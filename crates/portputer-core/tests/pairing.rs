@@ -50,9 +50,11 @@ fn pairs_then_reconnects_as_known() {
     assert_eq!(info.name, "Test Computer");
 
     // No code showing, then a wrong code.
-    assert!(session.pair("AAAA-BBBB-CCCC").is_err());
+    assert!(session.pair("2").is_err());
     let code = server.new_pairing_code();
-    assert!(session.pair("2222-3333-4444").is_err());
+    let wrong = if code == "2" { "3" } else { "2" };
+    assert!(session.pair(wrong).is_err());
+    assert!(session.pair("2222-3333-4444").is_err(), "legacy proof cannot pair with a short code");
     session.pair(&code.to_lowercase()).unwrap();
     assert!(session.info().unwrap().trusted);
     assert_eq!(server.paired().len(), 1);
@@ -90,6 +92,197 @@ fn pairs_then_reconnects_as_known() {
     for d in [server_dir, client_dir, other_dir] {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+#[test]
+fn short_pairing_codes_limit_attempts_and_support_three_characters() {
+    let server_dir = temp("short-code-server");
+    let client_dir = temp("short-code-client");
+    let server = start_server(&server_dir);
+    let config = ClientConfig {
+        store_dir: client_dir.clone(),
+        name: "Test Phone".into(),
+        observer: Arc::new(Events::default()),
+        local_clipboard: false,
+    };
+    let session = Session::connect("127.0.0.1", server.port(), None, config).unwrap();
+    let code = server.new_pairing_code_with_length(true);
+    assert_eq!(code.len(), 3);
+    for _ in 0..4 {
+        assert!(session.pair("2").is_err());
+    }
+    session.pair(&code.to_lowercase()).unwrap();
+    session.close();
+
+    let other_dir = temp("short-code-other");
+    let other = start_server(&other_dir);
+    let session = Session::connect(
+        "127.0.0.1",
+        other.port(),
+        None,
+        ClientConfig { store_dir: client_dir.clone(), name: "Test Phone".into(), observer: Arc::new(Events::default()), local_clipboard: false },
+    ).unwrap();
+    let code = other.new_pairing_code();
+    let wrong = if code == "2" { "3" } else { "2" };
+    for _ in 0..5 {
+        assert!(session.pair(wrong).is_err());
+    }
+    assert!(session.pair(&code).is_err(), "five attempts exhaust the code");
+    assert!(other.paired().is_empty());
+    session.close();
+    drop(other);
+    drop(server);
+    for d in [server_dir, client_dir, other_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn abandoned_attempts_count_and_replaced_codes_cannot_pair() {
+    use portputer_core::identity::{Identity, pairing_confirmation, pairing_start};
+    use portputer_core::protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
+    use portputer_core::transport;
+
+    let server_dir = temp("abandoned-server");
+    let server = start_server(&server_dir);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+        let hello = ClientMessage::Hello { name: "Test".into(), protocol: PROTOCOL_VERSION, transfer: false, datagram: None };
+        let identity = Identity::generate();
+        let mut hs = transport::initiate(Box::new(stream), &identity.private, &serde_json::to_vec(&hello).unwrap()).await.unwrap();
+        assert!(matches!(hs.reader.recv::<ServerMessage>().await.unwrap(), ServerMessage::Welcome { .. }));
+        let code = server.new_pairing_code();
+        let (client, message) = pairing_start(&code, &hs.hash, true);
+        hs.writer.send(&ClientMessage::PairStart { message: hex::encode(message) }).await.unwrap();
+        let ServerMessage::PairChallenge { message } = hs.reader.recv::<ServerMessage>().await.unwrap() else { panic!("no challenge") };
+        let key = client.finish(&hex::decode(message).unwrap()).unwrap();
+        server.new_pairing_code();
+        let proof = hex::encode(pairing_confirmation(&key, "client", &hs.hash));
+        hs.writer.send(&ClientMessage::PairConfirm { proof }).await.unwrap();
+        assert!(matches!(hs.reader.recv::<ServerMessage>().await.unwrap(), ServerMessage::Error { .. }));
+        assert!(server.paired().is_empty());
+
+        for _ in 0..5 {
+            let (_, message) = pairing_start("2", &hs.hash, true);
+            hs.writer.send(&ClientMessage::PairStart { message: hex::encode(message) }).await.unwrap();
+            assert!(matches!(hs.reader.recv::<ServerMessage>().await.unwrap(), ServerMessage::PairChallenge { .. }));
+        }
+        let (_, message) = pairing_start("2", &hs.hash, true);
+        hs.writer.send(&ClientMessage::PairStart { message: hex::encode(message) }).await.unwrap();
+        assert!(matches!(hs.reader.recv::<ServerMessage>().await.unwrap(), ServerMessage::Error { .. }));
+    });
+    drop(runtime);
+    drop(server);
+    let _ = std::fs::remove_dir_all(server_dir);
+}
+
+#[test]
+fn updated_client_can_pair_with_legacy_server() {
+    use portputer_core::identity::{Identity, proof};
+    use portputer_core::keys::Os;
+    use portputer_core::protocol::{ClientMessage, ServerMessage};
+    use portputer_core::transport;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let identity = Identity::generate();
+            let mut hs = transport::respond(Box::new(stream), &identity.private).await.unwrap();
+            hs.writer.send(&ServerMessage::Welcome {
+                server_id: identity.id(), name: "Old computer".into(), os: Os::Other, session: SessionKind::User,
+                user: String::new(), paired: false, version: "old".into(), power: vec![], audio: false, mute: false,
+                mic: false, files: false,
+            }).await.unwrap();
+            let code = "2345-6789-ABCD";
+            let client_proof = loop {
+                match hs.reader.recv::<ClientMessage>().await.unwrap() {
+                    ClientMessage::Pair { proof } => break proof,
+                    ClientMessage::Ping { .. } => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            };
+            assert_eq!(client_proof, hex::encode(proof(code, "client", &hs.hash)));
+            hs.writer.send(&ServerMessage::Paired { proof: hex::encode(proof(code, "server", &hs.hash)) }).await.unwrap();
+            while let Ok(message) = hs.reader.recv::<ClientMessage>().await {
+                if matches!(message, ClientMessage::ReleaseAll) { break; }
+            }
+        });
+    });
+    let client_dir = temp("legacy-client");
+    let config = ClientConfig {
+        store_dir: client_dir.clone(),
+        name: "Test Phone".into(),
+        observer: Arc::new(Events::default()),
+        local_clipboard: false,
+    };
+    let session = Session::connect("127.0.0.1", port, None, config).unwrap();
+    session.pair("2345-6789-ABCD").unwrap();
+    assert!(session.info().unwrap().trusted);
+    session.close();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(client_dir);
+}
+
+#[test]
+fn short_code_client_rejects_forged_server_confirmation() {
+    use portputer_core::identity::{Identity, pairing_start};
+    use portputer_core::keys::Os;
+    use portputer_core::protocol::{ClientMessage, ServerMessage};
+    use portputer_core::transport;
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let identity = Identity::generate();
+            let mut hs = transport::respond(Box::new(stream), &identity.private).await.unwrap();
+            hs.writer.send(&ServerMessage::Welcome {
+                server_id: identity.id(), name: "Computer".into(), os: Os::Other, session: SessionKind::User,
+                user: String::new(), paired: false, version: "test".into(), power: vec![], audio: false, mute: false,
+                mic: false, files: false,
+            }).await.unwrap();
+            let message = loop {
+                match hs.reader.recv::<ClientMessage>().await.unwrap() {
+                    ClientMessage::PairStart { message } => break message,
+                    ClientMessage::Ping { .. } => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            };
+            let (state, response) = pairing_start("2", &hs.hash, false);
+            state.finish(&hex::decode(message).unwrap()).unwrap();
+            hs.writer.send(&ServerMessage::PairChallenge { message: hex::encode(response) }).await.unwrap();
+            loop {
+                match hs.reader.recv::<ClientMessage>().await.unwrap() {
+                    ClientMessage::PairConfirm { .. } => break,
+                    ClientMessage::Ping { .. } => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
+            hs.writer.send(&ServerMessage::Paired { proof: hex::encode([0u8; 32]) }).await.unwrap();
+        });
+    });
+    let client_dir = temp("forged-client");
+    let config = ClientConfig {
+        store_dir: client_dir.clone(),
+        name: "Test Phone".into(),
+        observer: Arc::new(Events::default()),
+        local_clipboard: false,
+    };
+    let session = Session::connect("127.0.0.1", port, None, config).unwrap();
+    assert!(session.pair("2").is_err());
+    assert!(portputer_core::client::known_servers(&client_dir).is_empty());
+    session.close();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(client_dir);
 }
 
 #[test]

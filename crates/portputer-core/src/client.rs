@@ -17,7 +17,7 @@ use crate::audio::{self, Playback};
 #[cfg(not(target_os = "ios"))]
 use crate::discovery::Browser;
 use crate::discovery::{BrowseEvent, ServerAd};
-use crate::identity::{ClientStore, Identity, KnownServer, constant_time_eq, id_of, now_secs, proof};
+use crate::identity::{ClientStore, Identity, KnownServer, constant_time_eq, id_of, normalise_code, now_secs, pairing_confirmation, pairing_start, proof};
 use crate::jitter::{JitterBuffer, JitterStats};
 use crate::keys::Os;
 use crate::protocol::{ClientMessage, PROTOCOL_VERSION, PowerAction, ServerMessage, SessionKind, errors};
@@ -473,6 +473,12 @@ struct AudioReceiver {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
+enum PairState {
+    Legacy(String),
+    Challenge(spake2::Spake2<spake2::Ed25519Group>),
+    Confirmation(Vec<u8>),
+}
+
 impl Drop for AudioReceiver {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -669,7 +675,7 @@ impl Supervisor {
         });
         let mut audio: Option<AudioReceiver> = None;
         let mut mic: Option<MicSender> = None;
-        let mut pending_pair: Option<(String, std::sync::mpsc::Sender<Result<(), String>>)> = None;
+        let mut pending_pair: Option<(PairState, std::sync::mpsc::Sender<Result<(), String>>)> = None;
         let mut ping = tokio::time::interval(PING_EVERY);
         // Through the relay, the computer's direct addresses are tried now
         // and then, and the connection moves to one that answers.
@@ -708,11 +714,26 @@ impl Supervisor {
                             break Ended::Closed;
                         }
                         Command::Pair(code, reply) => {
-                            let message = ClientMessage::Pair { proof: hex::encode(proof(&code, "client", &hash)) };
+                            if pending_pair.is_some() {
+                                let _ = reply.send(Err("Pairing is already in progress.".into()));
+                                continue;
+                            }
+                            let normalised = normalise_code(&code);
+                            let (state, message) = match normalised.len() {
+                                1 | 3 => {
+                                    let (state, message) = pairing_start(&normalised, &hash, true);
+                                    (PairState::Challenge(state), ClientMessage::PairStart { message: hex::encode(message) })
+                                }
+                                12 => (PairState::Legacy(code.clone()), ClientMessage::Pair { proof: hex::encode(proof(&code, "client", &hash)) }),
+                                _ => {
+                                    let _ = reply.send(Err("Enter a one-, three-, or twelve-character pairing code.".into()));
+                                    continue;
+                                }
+                            };
                             if writer.send(&message).await.is_err() {
                                 let _ = reply.send(Err("Not connected.".into()));
                             } else {
-                                pending_pair = Some((code, reply));
+                                pending_pair = Some((state, reply));
                             }
                         }
                         Command::UseRelay(on) => {
@@ -769,9 +790,32 @@ impl Supervisor {
                         None => break Ended::Lost("connection closed".into()),
                     };
                     match message {
+                        ServerMessage::PairChallenge { message } => {
+                            let Some((PairState::Challenge(state), reply)) = pending_pair.take() else {
+                                break Ended::Refused("Unexpected pairing challenge.".into());
+                            };
+                            let key = hex::decode(&message).ok().and_then(|bytes| state.finish(&bytes).ok());
+                            let Some(key) = key else {
+                                let _ = reply.send(Err("The computer sent an invalid pairing challenge.".into()));
+                                break Ended::Refused("Invalid pairing challenge.".into());
+                            };
+                            let message = ClientMessage::PairConfirm { proof: hex::encode(pairing_confirmation(&key, "client", &hash)) };
+                            if writer.send(&message).await.is_err() {
+                                let _ = reply.send(Err("Not connected.".into()));
+                                break Ended::Lost("connection closed".into());
+                            }
+                            pending_pair = Some((PairState::Confirmation(key), reply));
+                        }
                         ServerMessage::Paired { proof: server_proof } => {
-                            let Some((code, reply)) = pending_pair.take() else { continue };
-                            let expected = proof(&code, "server", &hash);
+                            let Some((state, reply)) = pending_pair.take() else { continue };
+                            let expected = match state {
+                                PairState::Legacy(code) => proof(&code, "server", &hash),
+                                PairState::Confirmation(key) => pairing_confirmation(&key, "server", &hash),
+                                PairState::Challenge(_) => {
+                                    let _ = reply.send(Err("The computer sent an unexpected pairing response.".into()));
+                                    break Ended::Refused("Invalid pairing response.".into());
+                                }
+                            };
                             let genuine = hex::decode(&server_proof).is_ok_and(|p| constant_time_eq(&p, &expected));
                             if !genuine {
                                 let _ = reply.send(Err("The computer couldn't prove it knows the code.".into()));

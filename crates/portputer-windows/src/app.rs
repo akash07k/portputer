@@ -13,6 +13,7 @@ use portputer_core::keys::{self, Os};
 use portputer_core::protocol::{DEFAULT_PORT, PowerAction, SessionKind};
 use portputer_core::server::{Server, ServerConfig, ServerEvent, ServerObserver};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, UnregisterHotKey, VK_ESCAPE};
 use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
@@ -21,11 +22,13 @@ use crate::{hook, speech, ui};
 
 /// The version people see: the workspace's, in Cargo.toml.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CAPTURE_HOTKEY: i32 = 1;
 
 mod id {
     pub const ACCEPT: u16 = 101;
     pub const STARTUP: u16 = 102;
     pub const PAIR_NEW: u16 = 103;
+    pub const CODE_LENGTH: u16 = 110;
     pub const CODE: u16 = 104;
     pub const PAIRED: u16 = 105;
     pub const UNPAIR: u16 = 106;
@@ -69,6 +72,7 @@ struct Controls {
     startup: HWND,
     server_status: HWND,
     pair_new: HWND,
+    code_length: HWND,
     code_label: HWND,
     code: HWND,
     paired_label: HWND,
@@ -182,6 +186,7 @@ struct App {
     conn: Conn,
     generation: u64,
     capturing: bool,
+    hotkey_registered: bool,
     audio_wanted: bool,
     menu_keys: Vec<keys::MenuKey>,
     reach: HashMap<String, portputer_core::client::Reachability>,
@@ -275,6 +280,7 @@ impl App {
             startup: ui::checkbox(hwnd, "Start at login", id::STARTUP),
             server_status: l(""),
             pair_new: ui::button(hwnd, "Pair New Device", id::PAIR_NEW),
+            code_length: ui::checkbox(hwnd, "Use a three-character pairing code (one character is easy to guess)", id::CODE_LENGTH),
             code_label: l("Pairing code"),
             code: ui::edit(hwnd, id::CODE, true),
             paired_label: l("Paired devices"),
@@ -299,7 +305,7 @@ impl App {
             pair_label: l("Pairing code from the computer"),
             pair_code: ui::edit(hwnd, id::PAIR_CODE, false),
             pair: ui::button(hwnd, "Pair", id::PAIR),
-            capture: ui::checkbox(hwnd, "Send keyboard to computer (Control-Windows-Escape returns it)", id::CAPTURE),
+            capture: ui::checkbox(hwnd, "Send keyboard to computer (Control-Windows-Escape switches it)", id::CAPTURE),
             audio: ui::checkbox(hwnd, "Computer audio", id::AUDIO),
             mute_speakers: ui::checkbox(hwnd, "Mute computer speakers", id::MUTE_SPEAKERS),
             mic: ui::checkbox(hwnd, "Send microphone", id::MIC),
@@ -339,6 +345,7 @@ impl App {
         f.row(&[(c.accept, 2), (c.startup, 1)], h);
         f.row(&[(c.server_status, 1)], h);
         f.row(&[(c.pair_new, 1), (c.code_label, 1), (c.code, 2)], h + 2);
+        f.row(&[(c.code_length, 1)], h);
         f.row(&[(c.paired_label, 1)], h);
         f.row(&[(c.paired, 3), (c.unpair, 1)], 64);
         f.row(&[(c.relay_on, 1), (c.relay_status, 1)], h);
@@ -372,6 +379,7 @@ impl App {
         let running = self.server.is_some();
         ui::set_checked(c.accept, running);
         ui::enable(c.pair_new, running);
+        ui::enable(c.code_length, running);
         let pairing = self.server.as_ref().is_some_and(|s| s.pairing_seconds_left() > 0);
         ui::show(c.code_label, pairing);
         ui::show(c.code, pairing);
@@ -394,6 +402,19 @@ impl App {
             _ => None,
         };
         let trusted = matches!(&self.conn, Conn::Connected(i) if i.trusted);
+        if trusted && !self.hotkey_registered {
+            self.hotkey_registered = unsafe {
+                RegisterHotKey(Some(self.hwnd), CAPTURE_HOTKEY, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok()
+            };
+            if !self.hotkey_registered {
+                self.say("Control-Windows-Escape is unavailable. Use the Send keyboard to computer switch.");
+            }
+        } else if !trusted && self.hotkey_registered {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), CAPTURE_HOTKEY);
+            }
+            self.hotkey_registered = false;
+        }
         let untrusted = matches!(&self.conn, Conn::Connected(i) if !i.trusted);
         for h in [c.pair_label, c.pair_code, c.pair] {
             ui::show(h, untrusted);
@@ -525,7 +546,7 @@ impl App {
 
     fn new_pairing_code(&mut self) {
         let Some(server) = &self.server else { return };
-        let code = server.new_pairing_code();
+        let code = server.new_pairing_code_with_length(ui::checked(self.c.code_length));
         ui::set_text(self.c.code, &code);
         self.refresh();
         unsafe {
@@ -688,7 +709,7 @@ impl App {
                 Conn::Connected(i) => i.name.clone(),
                 _ => String::new(),
             };
-            self.say(&format!("Keyboard to {name}. Control-Windows-Escape returns it."));
+            self.say(&format!("Keyboard to {name}. Control-Windows-Escape switches it."));
         } else {
             self.capturing = false;
             hook::stop();
@@ -804,6 +825,7 @@ impl App {
                 }
             }
             id::PAIR_NEW => self.new_pairing_code(),
+            id::CODE_LENGTH if self.server.as_ref().is_some_and(|s| s.pairing_seconds_left() > 0) => self.new_pairing_code(),
             id::UNPAIR => {
                 if let Some(p) = ui::list_selection(self.c.paired).and_then(|i| self.paired.get(i)).cloned() {
                     if let Some(s) = &self.server {
@@ -1034,6 +1056,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             with_app(|a| a.command(control, notification));
             Some(LRESULT(0))
         }
+        WM_HOTKEY if wparam.0 == CAPTURE_HOTKEY as usize => {
+            with_app(|a| {
+                if matches!(&a.conn, Conn::Connected(i) if i.trusted) {
+                    if a.capturing {
+                        a.set_capturing(false);
+                        a.say("Keyboard to Windows.");
+                    } else {
+                        a.set_capturing(true);
+                    }
+                }
+            });
+            Some(LRESULT(0))
+        }
         WM_HSCROLL => {
             with_app(|a| {
                 if HWND(lparam.0 as *mut _) == a.c.volume {
@@ -1073,6 +1108,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             with_app(|a| {
                 a.set_capturing(false);
                 a.disconnect();
+                if a.hotkey_registered {
+                    let _ = unsafe { UnregisterHotKey(Some(hwnd), CAPTURE_HOTKEY) };
+                    a.hotkey_registered = false;
+                }
                 a.server = None;
             });
             tray(hwnd, false);
@@ -1172,6 +1211,7 @@ pub fn run() {
                 conn: Conn::Idle,
                 generation: 0,
                 capturing: false,
+                hotkey_registered: false,
                 audio_wanted: false,
                 menu_keys: vec![],
                 reach: HashMap::new(),

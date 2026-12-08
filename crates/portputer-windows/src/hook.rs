@@ -3,7 +3,7 @@
 //! and the Windows key, go to the computer too. Only Control-Alt-Delete and
 //! Windows-L can't be taken.
 //!
-//! - Keys are taken only while Portputer's window is in front.
+//! - Keys are taken globally while sending is on.
 //! - Control-Windows-Escape gives the keyboard back to Windows, as
 //!   Control-Command-Escape does on the Mac.
 //! - Keys other programs inject go to Windows.
@@ -128,8 +128,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             remove_if_idle(&mut hook);
             return was_swallowed;
         }
-        let in_front = unsafe { GetForegroundWindow() } == ui::main_window();
-        if !h.capturing || !in_front {
+        if !h.capturing {
             return false;
         }
         // Control-Windows-Escape.

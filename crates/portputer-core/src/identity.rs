@@ -2,7 +2,7 @@
 //!
 //! Each server and each client has a Curve25519 key pair, which the Noise
 //! handshake authenticates. A client pairs once with a code the server shows:
-//! both sides prove they know it with an HMAC over the handshake hash, so a
+//! both sides use SPAKE2 and confirm the key over the handshake hash, so a
 //! man in the middle, who has a different handshake with each side, can't.
 //! After that the server knows the client's public key and the client pins
 //! the server's.
@@ -58,8 +58,6 @@ pub fn id_of(public: &[u8; 32]) -> String {
 /// The characters of pairing codes: no 0, 1, I or O, which are easily
 /// confused, so 32 of them, 5 bits each.
 const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-/// Twelve characters: 60 bits.
-const CODE_LENGTH: usize = 12;
 pub const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CODE_TRIES: u32 = 5;
 
@@ -67,19 +65,22 @@ pub struct PairingCode {
     code: String,
     expires: Instant,
     tries_left: u32,
+    generation: [u8; 16],
 }
 
 impl PairingCode {
-    pub fn new() -> PairingCode {
-        let mut bytes = [0u8; CODE_LENGTH];
+    pub fn new(three_characters: bool) -> PairingCode {
+        let mut bytes = vec![0u8; if three_characters { 3 } else { 1 }];
         getrandom::fill(&mut bytes).expect("random bytes");
         let code = bytes.iter().map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char).collect();
-        PairingCode { code, expires: Instant::now() + CODE_LIFETIME, tries_left: CODE_TRIES }
+        let mut generation = [0; 16];
+        getrandom::fill(&mut generation).expect("random bytes");
+        PairingCode { code, expires: Instant::now() + CODE_LIFETIME, tries_left: CODE_TRIES, generation }
     }
 
-    /// The code in groups of four, as shown.
+    /// The code as shown.
     pub fn display(&self) -> String {
-        self.code.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-")
+        self.code.clone()
     }
 
     pub fn valid(&self) -> bool {
@@ -90,27 +91,23 @@ impl PairingCode {
         self.expires.saturating_duration_since(Instant::now())
     }
 
-    /// Checks a client's proof; each wrong one uses up a try.
-    pub fn check(&mut self, hash: &[u8], proof_hex: &str) -> bool {
+    /// Reserves an attempt before sending a SPAKE2 response, including abandoned attempts.
+    pub fn reserve(&mut self) -> Option<(String, [u8; 16])> {
         if !self.valid() {
-            return false;
+            return None;
         }
-        let expected = proof(&self.code, "client", hash);
-        let ok = hex::decode(proof_hex).map(|p| constant_time_eq(&p, &expected)).unwrap_or(false);
-        if !ok {
-            self.tries_left -= 1;
-        }
-        ok
+        self.tries_left -= 1;
+        Some((self.code.clone(), self.generation))
     }
 
-    pub fn server_proof(&self, hash: &[u8]) -> String {
-        hex::encode(proof(&self.code, "server", hash))
+    pub fn accepts(&self, generation: &[u8; 16]) -> bool {
+        self.generation == *generation && Instant::now() < self.expires
     }
 }
 
 impl Default for PairingCode {
     fn default() -> Self {
-        PairingCode::new()
+        PairingCode::new(false)
     }
 }
 
@@ -124,6 +121,25 @@ pub fn proof(code: &str, side: &str, hash: &[u8]) -> Vec<u8> {
     mac.update(side.as_bytes());
     mac.update(hash);
     mac.finalize().into_bytes().to_vec()
+}
+
+pub fn pairing_confirmation(key: &[u8], side: &str, hash: &[u8]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("any key length");
+    mac.update(b"portputer pairing spake2 v1");
+    mac.update(side.as_bytes());
+    mac.update(hash);
+    mac.finalize().into_bytes().to_vec()
+}
+
+pub fn pairing_start(code: &str, hash: &[u8], client: bool) -> (spake2::Spake2<spake2::Ed25519Group>, Vec<u8>) {
+    let password = spake2::Password::new(normalise_code(code).as_bytes());
+    let client_id = spake2::Identity::new(b"portputer pairing client v1");
+    let server_id = spake2::Identity::new(hash);
+    if client {
+        spake2::Spake2::start_a(&password, &client_id, &server_id)
+    } else {
+        spake2::Spake2::start_b(&password, &client_id, &server_id)
+    }
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -366,18 +382,30 @@ mod tests {
 
     #[test]
     fn pairing_proofs() {
-        let mut code = PairingCode::new();
+        let mut code = PairingCode::new(false);
+        assert_eq!(code.display().len(), 1);
+        assert_eq!(PairingCode::new(true).display().len(), 3);
+        let (_, generation) = code.reserve().unwrap();
+        for _ in 0..4 { assert!(code.reserve().is_some()); }
+        assert!(code.reserve().is_none());
+        assert!(code.accepts(&generation));
+        assert!(!PairingCode::new(false).accepts(&generation));
+    }
+
+    #[test]
+    fn pairing_exchange_is_bound_to_code_and_handshake() {
         let hash = [7u8; 32];
-        let shown = code.display();
-        assert_eq!(shown.len(), 14);
-        let good = hex::encode(proof(&shown.to_lowercase(), "client", &hash));
-        let bad = hex::encode(proof("WRONGWRONGXX", "client", &hash));
-        assert!(!code.check(&hash, &bad));
-        assert!(code.check(&hash, &good));
-        for _ in 0..4 {
-            code.check(&hash, &bad);
-        }
-        assert!(!code.check(&hash, &good), "tries are used up");
+        let (client, a) = pairing_start("a", &hash, true);
+        let (server, b) = pairing_start("A", &hash, false);
+        assert_eq!(client.finish(&b).unwrap(), server.finish(&a).unwrap());
+
+        let (client, a) = pairing_start("A", &hash, true);
+        let (server, b) = pairing_start("B", &hash, false);
+        assert_ne!(client.finish(&b).unwrap(), server.finish(&a).unwrap());
+
+        let (client, a) = pairing_start("A", &hash, true);
+        let (server, b) = pairing_start("A", &[8u8; 32], false);
+        assert_ne!(client.finish(&b).unwrap(), server.finish(&a).unwrap());
     }
 
     #[test]

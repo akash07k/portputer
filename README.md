@@ -63,7 +63,7 @@ Needs macOS 14.2 or later. Installing the microphone driver or login window supp
 One window, and an icon in the notification area. The window title shows the version.
 
 - The server for paired devices, Start at login, Pair New Device, and paired devices.
-- Computers on the network, Connect by Address, and the connected computer's controls: Send keyboard to computer (until Control-Windows-Escape), Computer audio, Send microphone, Use internet relay, Keys and Shortcuts, Power, Type, Send Files.
+- Computers on the network, Connect by Address, and the connected computer's controls: Send keyboard to computer (Control-Windows-Escape switches it globally), Computer audio, Send microphone, Use internet relay, Keys and Shortcuts, Power, Type, Send Files.
 - With NVDA, status changes are spoken through NVDA.
 
 Not available on Windows: the Portputer Microphone input, typing before login, and Restart Without Disk Unlock (BitLocker).
@@ -80,7 +80,7 @@ Everything works through either route: keys, audio, the microphone, the clipboar
 ## Privacy and security
 
 - Every connection is encrypted end to end (Noise, with Curve25519 and ChaCha20-Poly1305), including through the relay, which passes on data it can't read.
-- Pairing uses a 12-character code shown on the computer. Each side proves it knows the code, so a device can't pair without it, and nothing can pose as a paired computer.
+- Pairing uses a one-character code by default; a three-character code is also available. SPAKE2 prevents offline guessing, but one character has only 32 possibilities. Five online attempts have a 15.6% chance of guessing it. Use three characters for stronger protection. The SPAKE2 implementation has not had an independent security audit. Both devices must be updated for short-code pairing; existing paired devices continue to work.
 - Each computer and device has its own key, stored where only that account can read it.
 - The relay sees which computers are connected, IP addresses, and how much data passes. `relay/README.md` has the details.
 

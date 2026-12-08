@@ -131,9 +131,19 @@ struct SettingsView: View {
 struct PairingView: View {
     @EnvironmentObject var server: ServerModel
     @Environment(\.dismiss) private var dismiss
+    @State private var threeCharacters = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            Toggle("Use a three-character pairing code", isOn: $threeCharacters)
+                .onChange(of: threeCharacters) { _, value in
+                    if server.running && server.pairingCode?.count != (value ? 3 : 1) {
+                        server.newPairingCode(threeCharacters: value)
+                    }
+                }
+            if !threeCharacters {
+                Text("A one-character code is easy to guess. Use three characters for stronger protection.")
+            }
             if let code = server.pairingCode {
                 Text("Pairing code")
                     .font(.headline)
@@ -142,14 +152,14 @@ struct PairingView: View {
                     .font(.system(size: 34, weight: .semibold, design: .monospaced))
                     .textSelection(.enabled)
                     .accessibilityLabel(spelled(code))
-                Text("In Portputer on the device, connect to \(computerName()) and enter this code. It works for \(minutes(server.pairingSecondsLeft)), or until five wrong tries.")
+                Text("In Portputer on the device, connect to \(computerName()) and enter this code. It works for \(minutes(server.pairingSecondsLeft)), or five attempts.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Copy Code") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
                     }
-                    Button("New Code") { server.newPairingCode() }
+                    Button("New Code") { server.newPairingCode(threeCharacters: threeCharacters) }
                     Spacer()
                     Button("Cancel") {
                         server.cancelPairing()
@@ -160,7 +170,7 @@ struct PairingView: View {
             } else {
                 Text(server.paired.isEmpty ? "No pairing code." : "Paired devices: \(server.paired.map(\.name).joined(separator: ", ")).")
                 HStack {
-                    Button("New Code") { server.newPairingCode() }
+                    Button("New Code") { server.newPairingCode(threeCharacters: threeCharacters) }
                         .disabled(!server.running)
                     Spacer()
                     Button("Close") { dismiss() }
@@ -171,7 +181,11 @@ struct PairingView: View {
         .padding(24)
         .frame(width: 440)
         .onAppear {
-            if server.pairingCode == nil && server.running { server.newPairingCode() }
+            if let code = server.pairingCode {
+                threeCharacters = code.count == 3
+            } else if server.running {
+                server.newPairingCode(threeCharacters: threeCharacters)
+            }
         }
     }
 

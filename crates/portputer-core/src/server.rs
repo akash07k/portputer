@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use crate::Error;
 use crate::audio::{self, Capture};
 use crate::discovery::{self, AnnounceInfo, Announcement};
-use crate::identity::{Identity, PairedClient, PairingCode, ServerStore, id_of};
+use crate::identity::{Identity, PairedClient, PairingCode, ServerStore, constant_time_eq, id_of, pairing_confirmation, pairing_start};
 use crate::platform;
 use crate::protocol::{ClientMessage, PowerAction, ServerMessage, SessionKind, errors, notices};
 use crate::transport;
@@ -218,10 +218,14 @@ impl Server {
         self.shared.identity.id()
     }
 
-    /// Makes a new pairing code, good for ten minutes or five wrong tries,
+    /// Makes a new pairing code, good for ten minutes or five attempts,
     /// and returns it as shown.
     pub fn new_pairing_code(&self) -> String {
-        let code = PairingCode::new();
+        self.new_pairing_code_with_length(false)
+    }
+
+    pub fn new_pairing_code_with_length(&self, three_characters: bool) -> String {
+        let code = PairingCode::new(three_characters);
         let shown = code.display();
         *self.shared.pairing.lock().unwrap() = Some(code);
         shown
@@ -443,6 +447,7 @@ async fn serve(shared: Arc<Shared>, stream: transport::BoxStream, address: Optio
     let mut audio: Option<AudioSubscription> = None;
     let mut mic: Option<MicSink> = None;
     let mut clipboard_watch: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_pair: Option<(Vec<u8>, [u8; 16])> = None;
     let result: Result<(), Error> = async {
         loop {
             let message: ClientMessage = tokio::time::timeout(Duration::from_secs(30), reader.recv())
@@ -450,20 +455,52 @@ async fn serve(shared: Arc<Shared>, stream: transport::BoxStream, address: Optio
                 .map_err(|_| Error::Protocol("client stopped responding".into()))??;
             match message {
                 ClientMessage::Ping { n } => writer.send(&ServerMessage::Pong { n }).await?,
-                ClientMessage::Pair { proof } => {
+                ClientMessage::Pair { .. } => {
+                    writer.send(&ServerMessage::Error {
+                        code: errors::PAIRING_FAILED.into(),
+                        message: "Update Portputer on this device to pair with this computer.".into(),
+                    }).await?;
+                }
+                ClientMessage::PairStart { message } => {
+                    pending_pair = None;
+                    let reservation = {
+                        let mut pairing = shared.pairing.lock().unwrap();
+                        pairing.as_mut().and_then(PairingCode::reserve)
+                    };
+                    let Some((code, generation)) = reservation else {
+                        writer.send(&ServerMessage::Error {
+                            code: errors::NO_PAIRING_CODE.into(),
+                            message: "The pairing code is unavailable or has expired.".into(),
+                        }).await?;
+                        continue;
+                    };
+                    let (state, response) = pairing_start(&code, &hs.hash, false);
+                    let key = hex::decode(&message).ok().and_then(|bytes| state.finish(&bytes).ok());
+                    let Some(key) = key else {
+                        writer.send(&ServerMessage::Error {
+                            code: errors::PAIRING_FAILED.into(),
+                            message: "The pairing request was invalid.".into(),
+                        }).await?;
+                        continue;
+                    };
+                    pending_pair = Some((key, generation));
+                    writer.send(&ServerMessage::PairChallenge { message: hex::encode(response) }).await?;
+                }
+                ClientMessage::PairConfirm { proof } => {
                     let outcome = {
                         let mut pairing = shared.pairing.lock().unwrap();
-                        match pairing.as_mut() {
-                            None => Err(errors::NO_PAIRING_CODE),
-                            Some(code) => {
-                                if code.check(&hs.hash, &proof) {
-                                    let reply = code.server_proof(&hs.hash);
+                        match (pairing.as_ref(), pending_pair.take()) {
+                            (Some(code), Some((key, generation))) if code.accepts(&generation) => {
+                                let expected = pairing_confirmation(&key, "client", &hs.hash);
+                                if hex::decode(&proof).is_ok_and(|p| constant_time_eq(&p, &expected)) {
+                                    let reply = hex::encode(pairing_confirmation(&key, "server", &hs.hash));
                                     *pairing = None;
                                     Ok(reply)
                                 } else {
                                     Err(errors::PAIRING_FAILED)
                                 }
                             }
+                            _ => Err(errors::NO_PAIRING_CODE),
                         }
                     };
                     match outcome {

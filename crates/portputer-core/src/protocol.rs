@@ -54,6 +54,8 @@ pub enum ClientMessage {
     /// Proof of the pairing code: HMAC-SHA256 over "client" and the
     /// handshake hash, keyed with the normalised code, in hex.
     Pair { proof: String },
+    PairStart { message: String },
+    PairConfirm { proof: String },
     /// `repeat` marks the key-downs a held key repeats with.
     Key {
         code: String,
@@ -127,6 +129,7 @@ pub enum ServerMessage {
     /// The server's half of the pairing proof: "server" and the handshake
     /// hash.
     Paired { proof: String },
+    PairChallenge { message: String },
     Error { code: String, message: String },
     /// Something the person at the client should know, such as a missing
     /// permission on the server.

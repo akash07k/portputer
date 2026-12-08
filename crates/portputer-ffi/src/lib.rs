@@ -719,9 +719,13 @@ impl ServerHandle {
         self.with(|s| s.id()).unwrap_or_default()
     }
 
-    /// A new code, shown as XXXX-XXXX-XXXX, good for ten minutes.
+    /// A new one-character code, good for ten minutes.
     pub fn new_pairing_code(&self) -> String {
         self.with(|s| s.new_pairing_code()).unwrap_or_default()
+    }
+
+    pub fn new_three_character_pairing_code(&self) -> String {
+        self.with(|s| s.new_pairing_code_with_length(true)).unwrap_or_default()
     }
 
     pub fn cancel_pairing(&self) {

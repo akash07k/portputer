@@ -124,9 +124,9 @@ final class ServerModel: ObservableObject {
         if now.map(\.id) != connected.map(\.id) { connected = now }
     }
 
-    func newPairingCode() {
+    func newPairingCode(threeCharacters: Bool = false) {
         guard let handle else { return }
-        pairingCode = handle.newPairingCode()
+        pairingCode = threeCharacters ? handle.newThreeCharacterPairingCode() : handle.newPairingCode()
         pairingSecondsLeft = handle.pairingSecondsLeft()
     }
 

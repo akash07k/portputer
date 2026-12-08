@@ -32,13 +32,16 @@ After it, both sides know each other's static public key. Every later frame is a
 
 ### Pairing
 
-The server shows a pairing code: 12 characters from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ` (60 bits), shown as `XXXX-XXXX-XXXX`, valid for 10 minutes or 5 wrong tries. The normalised code is the typed code in upper case without separators.
+The server shows one character by default, or three characters when selected, from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`. The code is valid for 10 minutes or five attempts, including abandoned attempts. One character has 32 possibilities; five online guesses have a 15.6% chance of success. Three characters have 32,768 possibilities. The normalised code is the typed code in upper case without separators.
 
-- Client: `{"type":"pair","proof":hex(HMAC-SHA256(code, "client" || h))}`, where `h` is the Noise handshake hash.
-- Server, if the proof matches: stores the client's static key, then `{"type":"paired","proof":hex(HMAC-SHA256(code, "server" || h))}`.
-- The client checks the server's proof, then pins the server's static key under its ID.
+The client uses SPAKE2 role A, with client identity `portputer pairing client v1` and server identity `h`, the Noise handshake hash. The server uses role B with the same identities.
 
-A man in the middle has a different `h` with each side, so can't produce either proof without the code. A client sends nothing but `pair` and `ping` to a server until it is paired both ways: the server knows the client's key (`welcome.paired`) and the client has the server's key pinned.
+- Client: `{"type":"pair_start","message":hex(A)}`.
+- Server reserves an attempt, then sends `{"type":"pair_challenge","message":hex(B)}`.
+- Client: `{"type":"pair_confirm","proof":hex(HMAC-SHA256(key, "portputer pairing spake2 v1" || "client" || h))}`.
+- Server checks the proof, stores the client's static key, then sends `{"type":"paired","proof":hex(HMAC-SHA256(key, "portputer pairing spake2 v1" || "server" || h))}`. The client checks it before pinning the server's key.
+
+SPAKE2 prevents offline guesses. Binding it to `h` prevents a man in the middle from substituting a different Noise connection. Existing paired devices continue to connect. Short-code pairing requires updated clients and servers; updated clients can still pair with older servers using their 12-character codes. New servers reject legacy proofs.
 
 ### Messages from the server
 
